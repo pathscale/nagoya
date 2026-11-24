@@ -714,8 +714,7 @@ mod host {
     /// Remove a file.
     pub async fn remove_file(path: impl AsPath) -> Result<(), Error> {
         let p = path.as_eko_path()?;
-        eko::file::remove_file(p);
-        Ok(())
+        eko::file::remove_file(p).map_err(map_eko_err)
     }
 
     /// Remove a directory and everything under it.
@@ -923,7 +922,7 @@ mod tests {
             file.read_exact(&mut back).await.unwrap();
             assert_eq!(&back, b"the bytes");
         });
-        eko::file::remove_file(&path);
+        let _ = eko::file::remove_file(&path);
     }
 
     #[test]
@@ -941,7 +940,7 @@ mod tests {
 
             file.sync_data().await.unwrap();
         });
-        eko::file::remove_file(&path);
+        let _ = eko::file::remove_file(&path);
     }
 
     #[test]
@@ -963,7 +962,7 @@ mod tests {
             let error = file.read_exact(&mut exact).await.unwrap_err();
             assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
         });
-        eko::file::remove_file(&path);
+        let _ = eko::file::remove_file(&path);
     }
 
     #[test]
@@ -979,7 +978,7 @@ mod tests {
             assert_eq!(file.seek(SeekFrom::End(-1)).await.unwrap(), 99);
             assert_eq!(file.stream_position().await.unwrap(), 99);
         });
-        eko::file::remove_file(&path);
+        let _ = eko::file::remove_file(&path);
     }
 
     #[test]
