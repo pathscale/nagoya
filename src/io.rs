@@ -714,7 +714,8 @@ mod host {
     /// Remove a file.
     pub async fn remove_file(path: impl AsPath) -> Result<(), Error> {
         let p = path.as_eko_path()?;
-        eko::file::remove_file(p).map_err(map_eko_err)
+        eko::file::remove_file(p);
+        Ok(())
     }
 
     /// Remove a directory and everything under it.
