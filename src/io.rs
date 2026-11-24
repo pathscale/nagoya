@@ -696,44 +696,44 @@ mod host {
     /// Read a whole file.
     pub async fn read(path: impl AsPath) -> Result<alloc::vec::Vec<u8>, Error> {
         let p = path.as_eko_path()?;
-        eko::compat::fs::read(p).map_err(map_eko_err)
+        eko::file::read(p).map_err(map_eko_err)
     }
 
     /// Replace a file's contents.
     pub async fn write(path: impl AsPath, contents: impl AsRef<[u8]>) -> Result<(), Error> {
         let p = path.as_eko_path()?;
-        eko::compat::fs::write(p, contents).map_err(map_eko_err)
+        eko::file::write(p, contents).map_err(map_eko_err)
     }
 
     /// How long the file at `path` is, without opening it.
     pub async fn metadata(path: impl AsPath) -> Result<u64, Error> {
         let p = path.as_eko_path()?;
-        Ok(eko::compat::fs::metadata(p).map_err(map_eko_err)?.len())
+        Ok(eko::file::metadata(p).map_err(map_eko_err)?.len())
     }
 
     /// Remove a file.
     pub async fn remove_file(path: impl AsPath) -> Result<(), Error> {
         let p = path.as_eko_path()?;
-        eko::compat::fs::remove_file(p).map_err(map_eko_err)
+        eko::file::remove_file(p).map_err(map_eko_err)
     }
 
     /// Remove a directory and everything under it.
     pub async fn remove_dir_all(path: impl AsPath) -> Result<(), Error> {
         let p = path.as_eko_path()?;
-        eko::compat::fs::remove_dir_all(p).map_err(map_eko_err)
+        eko::fs::remove_dir_all(p).map_err(map_eko_err)
     }
 
     /// Rename a file, replacing the destination if it exists.
     pub async fn rename(from: impl AsPath, to: impl AsPath) -> Result<(), Error> {
         let from = from.as_eko_path()?;
         let to = to.as_eko_path()?;
-        eko::compat::fs::rename(from, to).map_err(map_eko_err)
+        eko::file::rename(from, to).map_err(map_eko_err)
     }
 
     /// Create a directory and every missing parent.
     pub async fn create_dir_all(path: impl AsPath) -> Result<(), Error> {
         let p = path.as_eko_path()?;
-        eko::compat::fs::create_dir_all(p).map_err(map_eko_err)
+        eko::fs::create_dir_all(p).map_err(map_eko_err)
     }
 }
 
@@ -907,7 +907,7 @@ mod tests {
     use crate::block_on;
 
     fn scratch(name: &str) -> eko::path::PathBuf {
-        eko::compat::env::temp_dir()
+        eko::path::PathBuf::from(eko::env::temp_dir())
             .join(&alloc::format!("nagoya-io-{name}-{}", eko::proc::id()))
     }
 
@@ -922,7 +922,7 @@ mod tests {
             file.read_exact(&mut back).await.unwrap();
             assert_eq!(&back, b"the bytes");
         });
-        let _ = eko::compat::fs::remove_file(&path);
+        eko::file::remove_file(&path);
     }
 
     #[test]
@@ -940,7 +940,7 @@ mod tests {
 
             file.sync_data().await.unwrap();
         });
-        let _ = eko::compat::fs::remove_file(&path);
+        eko::file::remove_file(&path);
     }
 
     #[test]
@@ -962,7 +962,7 @@ mod tests {
             let error = file.read_exact(&mut exact).await.unwrap_err();
             assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
         });
-        let _ = eko::compat::fs::remove_file(&path);
+        eko::file::remove_file(&path);
     }
 
     #[test]
@@ -978,7 +978,7 @@ mod tests {
             assert_eq!(file.seek(SeekFrom::End(-1)).await.unwrap(), 99);
             assert_eq!(file.stream_position().await.unwrap(), 99);
         });
-        let _ = eko::compat::fs::remove_file(&path);
+        eko::file::remove_file(&path);
     }
 
     #[test]
@@ -992,9 +992,9 @@ mod tests {
         let path = scratch("removed");
         block_on(async {
             create(&path).await.unwrap();
-            assert!(eko::compat::fs::metadata(&path).is_ok());
+            assert!(eko::file::metadata(&path).is_ok());
             remove_file(&path).await.unwrap();
         });
-        assert!(eko::compat::fs::metadata(&path).is_err());
+        assert!(eko::file::metadata(&path).is_err());
     }
 }
