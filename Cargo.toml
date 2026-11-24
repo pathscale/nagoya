@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 description = "An async runtime that does not need an operating system"
 repository = "https://github.com/pathscale/nagoya"
 readme = "README.md"
-exclude = [".cargo/**", ".github/**", "sysroot-empty/**"]
+exclude = [".cargo/**", ".github/**"]
 keywords = ["async", "runtime", "executor", "no-std", "work-stealing"]
 categories = ["asynchronous", "concurrency", "no-std"]
 
