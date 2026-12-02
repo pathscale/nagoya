@@ -325,7 +325,7 @@ impl Executor {
     /// or cancel. All of that is the price of a thing that suspends.
     ///
     /// Plenty of work does not suspend. A tick that reads a book and writes a
-    /// number, a checkpoint of one partition, a fan-out over a range — these run
+    /// number, a checkpoint of one partition, a fan-out over a range: these run
     /// start to finish on whichever worker takes them, and paying for a task to
     /// carry them is paying for nothing.
     ///
