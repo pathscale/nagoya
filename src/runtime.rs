@@ -29,6 +29,9 @@ use st3::fanout::{Pool, Tuning};
 
 use crate::{Executor, JoinHandle};
 
+mod local;
+pub use local::{LocalAdmissionError, LocalRejected, LocalRuntime, LocalTask};
+
 pub(crate) struct EkoHost {
     slots: alloc::vec::Vec<(eko::thread::Mutex<u8>, eko::thread::Condvar)>,
 }
@@ -172,15 +175,13 @@ impl Runtime {
         let parking = host.clone();
         let pool = Pool::with_tuning(workers, 1024, host, builder.tuning);
         let _ = &builder.label;
-        let stack_bytes = builder.stack_size.unwrap_or(2 * 1024 * 1024);
         for id in 0..workers {
             let pool = pool.clone();
             let runner = pool.runner(id);
-            eko::thread::spawn_detached(stack_bytes, move || {
+            builder.start_thread(move || {
                 let _current = crate::task::mark_current(&pool, id);
                 let _ = pool.run(runner);
-            })
-            .expect("a runtime thread");
+            });
         }
         Self {
             parking,
@@ -379,6 +380,25 @@ impl Builder {
     #[must_use]
     pub fn build(&self) -> Runtime {
         Runtime::start(self)
+    }
+
+    /// Start the configured threads as dedicated local lanes.
+    ///
+    /// Each lane admits up to `capacity_per_lane` queued and live tasks.
+    /// Lane threads use the configured stack size. Pool tuning applies
+    /// only to `build`, which starts a work-stealing runtime.
+    ///
+    /// # Panics
+    ///
+    /// If the capacity is zero or a lane thread cannot be started.
+    #[must_use]
+    pub fn build_local(&self, capacity_per_lane: usize) -> LocalRuntime {
+        LocalRuntime::start(self, capacity_per_lane)
+    }
+
+    fn start_thread(&self, run: impl FnOnce() + Send + 'static) {
+        let stack_bytes = self.stack_size.unwrap_or(2 * 1024 * 1024);
+        eko::thread::spawn_detached(stack_bytes, run).expect("a runtime thread");
     }
 }
 
