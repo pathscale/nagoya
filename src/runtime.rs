@@ -33,7 +33,27 @@ mod local;
 pub use local::{LocalAdmissionError, LocalRejected, LocalRuntime, LocalTask};
 
 pub(crate) struct EkoHost {
-    slots: alloc::vec::Vec<(eko::thread::Mutex<u8>, eko::thread::Condvar)>,
+    slots: alloc::vec::Vec<(eko::thread::Mutex<ParkState>, eko::thread::Condvar)>,
+    maintenance: Option<fn(usize)>,
+}
+
+#[derive(Default)]
+struct ParkState {
+    permit: bool,
+    waiting: bool,
+    pending: bool,
+    owner: Option<eko::thread::ThreadId>,
+    closed: bool,
+}
+
+impl ParkState {
+    fn request_maintenance(&mut self, wake: &eko::thread::Condvar) {
+        let notify = self.waiting && !self.pending;
+        self.pending = true;
+        if notify {
+            wake.notify_one();
+        }
+    }
 }
 
 impl core::fmt::Debug for EkoHost {
@@ -46,11 +66,18 @@ impl core::fmt::Debug for EkoHost {
 
 impl EkoHost {
     pub(crate) fn new(workers: usize) -> Self {
+        Self::with_maintenance(workers, None)
+    }
+
+    fn with_maintenance(workers: usize, maintenance: Option<fn(usize)>) -> Self {
         let mut slots = alloc::vec::Vec::with_capacity(workers);
         for _ in 0..workers {
-            slots.push((eko::thread::Mutex::new(0u8), eko::thread::Condvar::new()));
+            slots.push((
+                eko::thread::Mutex::new(ParkState::default()),
+                eko::thread::Condvar::new(),
+            ));
         }
-        Self { slots }
+        Self { slots, maintenance }
     }
 
     pub(crate) fn spurious(&self) -> u64 {
@@ -60,24 +87,30 @@ impl EkoHost {
     pub(crate) fn park_slot(&self, worker: usize) {
         let (lock, cvar) = &self.slots[worker];
         let mut guard = lock.lock();
-        if *guard == 1 {
-            *guard = 0;
-            return;
-        }
-        *guard = 2;
-        while *guard == 2 {
+        // A scheduling permit takes priority. A maintenance return is a
+        // spurious park return and leaves any later unpark permit intact.
+        while !guard.permit {
+            if guard.pending && guard.owner == Some(eko::thread::current_id()) {
+                if let Some(run) = self.maintenance {
+                    guard.pending = false;
+                    guard.waiting = false;
+                    drop(guard);
+                    run(worker);
+                    return;
+                }
+            }
+            guard.waiting = true;
             guard = cvar.wait(guard);
         }
-        if *guard == 1 {
-            *guard = 0;
-        }
+        guard.waiting = false;
+        guard.permit = false;
     }
 
     pub(crate) fn unpark_slot(&self, worker: usize) {
         let (lock, cvar) = &self.slots[worker];
         let mut guard = lock.lock();
-        let was_asleep = *guard == 2;
-        *guard = 1;
+        let was_asleep = guard.waiting && !guard.permit;
+        guard.permit = true;
         drop(guard);
         if was_asleep {
             cvar.notify_one();
@@ -97,6 +130,19 @@ impl st3::fanout::Host for EkoHost {
     fn now_ns(&self) -> u64 {
         eko::clock::now_ns()
     }
+}
+
+/// Why a worker maintenance request was rejected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MaintenanceError {
+    /// The worker index is outside this runtime.
+    InvalidWorker,
+    /// This runtime has no maintenance callback.
+    Disabled,
+    /// The parking slot is contended or its owner is unavailable.
+    Busy,
+    /// Pool shutdown has started.
+    Closed,
 }
 
 /// A work-stealing pool that started its own threads.
@@ -165,28 +211,100 @@ impl Runtime {
         Builder::new()
     }
 
-    fn start(builder: &Builder) -> Self {
+    fn start(builder: &Builder, maintenance: Option<fn(usize)>) -> Self {
         let workers = builder.workers.max(1);
         assert!(
             workers <= usize::BITS as usize,
             "worker count exceeds the pool bitmap capacity"
         );
-        let host = Arc::new(EkoHost::new(workers));
+        let host = Arc::new(EkoHost::with_maintenance(workers, maintenance));
         let parking = host.clone();
         let pool = Pool::with_tuning(workers, 1024, host, builder.tuning);
         let _ = &builder.label;
         for id in 0..workers {
             let pool = pool.clone();
             let runner = pool.runner(id);
+            let maintenance = maintenance.map(|run| (run, parking.clone()));
             builder.start_thread(move || {
                 let _current = crate::task::mark_current(&pool, id);
-                let _ = pool.run(runner);
+                if let Some((run, parking)) = maintenance {
+                    let (lock, _) = &parking.slots[id];
+                    lock.lock().owner = Some(eko::thread::current_id());
+                    let _ = pool.run(runner);
+                    // Shutdown can bypass Host::park. Close admission and
+                    // claim the last pending request in the same step.
+                    let pending = {
+                        let mut state = lock.lock();
+                        state.closed = true;
+                        state.owner = None;
+                        core::mem::take(&mut state.pending)
+                    };
+                    if pending {
+                        run(id);
+                    }
+                } else {
+                    let _ = pool.run(runner);
+                }
             });
         }
         Self {
             parking,
             executor: Executor::new(pool),
         }
+    }
+
+    /// Queue an idle maintenance pass for every physical worker in this runtime.
+    ///
+    /// Each worker has one pending bit, including before its thread starts.
+    /// Submissions coalesce until that worker claims the bit. Submissions for
+    /// that worker during its callback queue another pass. A worker exiting
+    /// the scheduler services its final pending bit before leaving.
+    ///
+    /// This acquires one parking lock at a time and returns after submission.
+    /// Callbacks run outside the parking locks.
+    ///
+    /// Returns [`MaintenanceError::Disabled`] without submitting anything
+    /// if there is no callback. If shutdown races the sweep, this can return
+    /// [`MaintenanceError::Closed`] after submitting to some workers. Those
+    /// submissions remain queued for their respective owners.
+    pub fn request_maintenance_all(&self) -> Result<(), MaintenanceError> {
+        if self.parking.maintenance.is_none() {
+            return Err(MaintenanceError::Disabled);
+        }
+        for (lock, cvar) in &self.parking.slots {
+            let mut state = lock.lock();
+            if state.closed || !self.pool().is_running() {
+                return Err(MaintenanceError::Closed);
+            }
+            state.request_maintenance(cvar);
+        }
+        Ok(())
+    }
+
+    /// Request a maintenance pass on the owned thread for zero-based `worker`.
+    ///
+    /// Requests accepted before the worker claims the pending bit share one
+    /// pass. A request accepted during a pass schedules a subsequent pass.
+    /// The worker services the bit at its next park or on scheduler exit.
+    /// Shutdown rejects new requests and can overlap the final accepted pass.
+    ///
+    /// This tries the parking lock once. An error leaves the request unqueued.
+    pub fn try_request_maintenance(&self, worker: usize) -> Result<(), MaintenanceError> {
+        let Some((lock, cvar)) = self.parking.slots.get(worker) else {
+            return Err(MaintenanceError::InvalidWorker);
+        };
+        if self.parking.maintenance.is_none() {
+            return Err(MaintenanceError::Disabled);
+        }
+        let mut state = lock.try_lock().ok_or(MaintenanceError::Busy)?;
+        if !self.pool().is_running() {
+            return Err(MaintenanceError::Closed);
+        }
+        if state.owner.is_none() {
+            return Err(MaintenanceError::Busy);
+        }
+        state.request_maintenance(cvar);
+        Ok(())
     }
 
     /// Run a future on this runtime's threads.
@@ -379,7 +497,21 @@ impl Builder {
     /// exceeds `usize::BITS`.
     #[must_use]
     pub fn build(&self) -> Runtime {
-        Runtime::start(self)
+        Runtime::start(self, None)
+    }
+
+    /// Start the pool with an idle maintenance callback.
+    ///
+    /// The callback receives the physical worker's index and can access its
+    /// thread-local state. Keep it brief so the worker can resume scheduling.
+    /// The callback must return normally.
+    ///
+    /// # Panics
+    ///
+    /// The same conditions as [`Builder::build`].
+    #[must_use]
+    pub fn build_with_maintenance(&self, maintenance: fn(usize)) -> Runtime {
+        Runtime::start(self, Some(maintenance))
     }
 
     /// Start the configured threads as dedicated local lanes.
