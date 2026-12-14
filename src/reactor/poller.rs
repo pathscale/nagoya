@@ -134,6 +134,18 @@ impl Poller {
     pub fn wake(&self) -> Result<()> {
         self.0.wake()
     }
+
+    #[inline]
+    pub(crate) fn rearm_readable(&self, _fd: i32) {
+        #[cfg(target_os = "windows")]
+        self.0.rearm(_fd, true, false);
+    }
+
+    #[inline]
+    pub(crate) fn rearm_writable(&self, _fd: i32) {
+        #[cfg(target_os = "windows")]
+        self.0.rearm(_fd, false, true);
+    }
 }
 
 // --- eko ------------------------------------------------------------------
@@ -227,7 +239,7 @@ mod sys {
     }
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(not(any(target_os = "none", target_os = "windows")))]
 mod sys {
     use alloc::vec::Vec;
 
@@ -329,10 +341,331 @@ mod sys {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod sys {
+    use alloc::vec::Vec;
+    use core::mem;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use eko::libc_lite as libc;
+    use eko::libc_lite::win32::{
+        INVALID_SOCKET, SOCKET, SOCKET_ERROR, WSAGetLastError, WSAPOLLFD, WSAPoll, bind,
+        closesocket, connect, getsockname, ioctlsocket, recv, send, socket,
+    };
+
+    use super::super::error::{Errno, Result};
+    use super::{Event, Interest};
+
+    #[derive(Debug, Clone, Copy)]
+    struct Entry {
+        fd: i32,
+        token: u64,
+        interest: Interest,
+        armed_read: bool,
+        armed_write: bool,
+    }
+
+    #[derive(Debug)]
+    struct WakeSocket {
+        tx: SOCKET,
+        rx: SOCKET,
+        pending: AtomicBool,
+    }
+
+    impl WakeSocket {
+        fn new() -> Result<Self> {
+            libc::ensure_winsock();
+            let last_wsa = || Errno(libc::wsa_err_to_errno(unsafe { WSAGetLastError() }));
+
+            let rx = unsafe { socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_UDP) };
+            if rx == INVALID_SOCKET {
+                return Err(last_wsa());
+            }
+            let tx = unsafe { socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_UDP) };
+            if tx == INVALID_SOCKET {
+                let err = last_wsa();
+                unsafe { closesocket(rx) };
+                return Err(err);
+            }
+
+            let set_nonblock = |s: SOCKET| -> Result<()> {
+                let mut one: u32 = 1;
+                if unsafe { ioctlsocket(s, libc::FIONBIO, &mut one) } != 0 {
+                    Err(last_wsa())
+                } else {
+                    Ok(())
+                }
+            };
+            if let Err(err) = set_nonblock(rx).and_then(|()| set_nonblock(tx)) {
+                unsafe {
+                    closesocket(tx);
+                    closesocket(rx);
+                }
+                return Err(err);
+            }
+
+            let mut addr: libc::sockaddr_in = unsafe { mem::zeroed() };
+            addr.sin_family = libc::AF_INET as libc::sa_family_t;
+            addr.sin_port = 0;
+            addr.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+            let addr_len = mem::size_of::<libc::sockaddr_in>() as i32;
+            if unsafe { bind(rx, core::ptr::addr_of!(addr).cast(), addr_len) } != 0 {
+                let err = last_wsa();
+                unsafe {
+                    closesocket(tx);
+                    closesocket(rx);
+                }
+                return Err(err);
+            }
+
+            let mut bound: libc::sockaddr_in = unsafe { mem::zeroed() };
+            let mut bound_len = addr_len;
+            if unsafe { getsockname(rx, core::ptr::addr_of_mut!(bound).cast(), &mut bound_len) } != 0
+            {
+                let err = last_wsa();
+                unsafe {
+                    closesocket(tx);
+                    closesocket(rx);
+                }
+                return Err(err);
+            }
+            if unsafe { connect(tx, core::ptr::addr_of!(bound).cast(), bound_len) } != 0 {
+                let err = last_wsa();
+                unsafe {
+                    closesocket(tx);
+                    closesocket(rx);
+                }
+                return Err(err);
+            }
+
+            Ok(Self {
+                tx,
+                rx,
+                pending: AtomicBool::new(false),
+            })
+        }
+
+        fn wake(&self) -> Result<()> {
+            if !self.pending.swap(true, Ordering::AcqRel) {
+                let byte = [1u8; 1];
+                let sent = unsafe { send(self.tx, byte.as_ptr().cast(), 1, 0) };
+                if sent == SOCKET_ERROR {
+                    let wsa = unsafe { WSAGetLastError() };
+                    let errno = libc::wsa_err_to_errno(wsa);
+                    if errno != libc::EWOULDBLOCK {
+                        self.pending.store(false, Ordering::Release);
+                        return Err(Errno(errno));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn drain(&self) {
+            let mut buf = [0u8; 64];
+            loop {
+                let n = unsafe { recv(self.rx, buf.as_mut_ptr().cast(), buf.len() as i32, 0) };
+                if n <= 0 {
+                    break;
+                }
+            }
+            self.pending.store(false, Ordering::Release);
+        }
+    }
+
+    impl Drop for WakeSocket {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = closesocket(self.tx);
+                let _ = closesocket(self.rx);
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    pub(super) struct Poller {
+        entries: eko::thread::Mutex<Vec<Entry>>,
+        wake: WakeSocket,
+        waiting: AtomicBool,
+    }
+
+    impl Poller {
+        pub(super) fn new() -> Result<Self> {
+            Ok(Self {
+                entries: eko::thread::Mutex::new(Vec::new()),
+                wake: WakeSocket::new()?,
+                waiting: AtomicBool::new(false),
+            })
+        }
+
+        pub(super) fn add(&self, fd: i32, token: u64, interest: Interest) -> Result<()> {
+            let mut entries = self.entries.lock();
+            if entries.iter().any(|e| e.fd == fd) {
+                return Err(Errno(libc::EINVAL));
+            }
+            entries.push(Entry {
+                fd,
+                token,
+                interest,
+                armed_read: interest.readable,
+                armed_write: interest.writable,
+            });
+            drop(entries);
+            if self.waiting.load(Ordering::Acquire) {
+                let _ = self.wake.wake();
+            }
+            Ok(())
+        }
+
+        pub(super) fn modify(&self, fd: i32, token: u64, interest: Interest) -> Result<()> {
+            let mut entries = self.entries.lock();
+            let Some(entry) = entries.iter_mut().find(|e| e.fd == fd) else {
+                return Err(Errno(libc::EBADF));
+            };
+            entry.token = token;
+            entry.interest = interest;
+            entry.armed_read = interest.readable;
+            entry.armed_write = interest.writable;
+            drop(entries);
+            if self.waiting.load(Ordering::Acquire) {
+                let _ = self.wake.wake();
+            }
+            Ok(())
+        }
+
+        pub(super) fn remove(&self, fd: i32) -> Result<()> {
+            let mut entries = self.entries.lock();
+            if let Some(pos) = entries.iter().position(|e| e.fd == fd) {
+                entries.swap_remove(pos);
+            }
+            Ok(())
+        }
+
+        pub(super) fn rearm(&self, fd: i32, read: bool, write: bool) {
+            let mut changed = false;
+            {
+                let mut entries = self.entries.lock();
+                if let Some(entry) = entries.iter_mut().find(|e| e.fd == fd) {
+                    if read && entry.interest.readable && !entry.armed_read {
+                        entry.armed_read = true;
+                        changed = true;
+                    }
+                    if write && entry.interest.writable && !entry.armed_write {
+                        entry.armed_write = true;
+                        changed = true;
+                    }
+                }
+            }
+            if changed && self.waiting.load(Ordering::Acquire) {
+                let _ = self.wake.wake();
+            }
+        }
+
+        pub(super) fn wait(&self, out: &mut Vec<Event>, timeout_ns: Option<u64>) -> Result<()> {
+            let timeout_ms = match timeout_ns {
+                None => -1,
+                Some(0) => 0,
+                Some(ns) => {
+                    let ms = ns.div_ceil(1_000_000);
+                    ms.min(i32::MAX as u64) as i32
+                }
+            };
+
+            let mut wsa_fds: Vec<WSAPOLLFD> = Vec::new();
+            let mut tokens: Vec<(i32, u64)> = Vec::new();
+            wsa_fds.push(WSAPOLLFD {
+                fd: self.wake.rx,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            struct WaitGuard<'a>(&'a AtomicBool);
+            impl Drop for WaitGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+
+            self.waiting.store(true, Ordering::SeqCst);
+            let _guard = WaitGuard(&self.waiting);
+
+            {
+                let entries = self.entries.lock();
+                for entry in entries.iter() {
+                    let mut mask = 0i16;
+                    if entry.armed_read && entry.interest.readable {
+                        mask |= libc::POLLIN;
+                    }
+                    if entry.armed_write && entry.interest.writable {
+                        mask |= libc::POLLOUT;
+                    }
+                    if mask != 0 {
+                        wsa_fds.push(WSAPOLLFD {
+                            fd: (entry.fd as u32) as SOCKET,
+                            events: mask,
+                            revents: 0,
+                        });
+                        tokens.push((entry.fd, entry.token));
+                    }
+                }
+            }
+
+            let rc = unsafe { WSAPoll(wsa_fds.as_mut_ptr(), wsa_fds.len() as u32, timeout_ms) };
+            drop(_guard);
+
+            if rc == SOCKET_ERROR {
+                let errno = libc::wsa_err_to_errno(unsafe { WSAGetLastError() });
+                let err = Errno(errno);
+                if err.interrupted() {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+
+            if (wsa_fds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
+                self.wake.drain();
+            }
+
+            if rc > 0 {
+                let mut entries = self.entries.lock();
+                for (pfd, &(fd, token)) in wsa_fds[1..].iter().zip(tokens.iter()) {
+                    let flags = pfd.revents;
+                    if flags == 0 {
+                        continue;
+                    }
+                    let failed = (flags & (libc::POLLHUP | libc::POLLERR)) != 0;
+                    let readable = failed || (flags & libc::POLLIN) != 0;
+                    let writable = failed || (flags & libc::POLLOUT) != 0;
+                    if let Some(entry) = entries.iter_mut().find(|e| e.fd == fd && e.token == token)
+                    {
+                        if readable {
+                            entry.armed_read = false;
+                        }
+                        if writable {
+                            entry.armed_write = false;
+                        }
+                    }
+                    out.push(Event {
+                        token,
+                        readable,
+                        writable,
+                        hangup: failed,
+                    });
+                }
+            }
+            Ok(())
+        }
+
+        pub(super) fn wake(&self) -> Result<()> {
+            self.wake.wake()
+        }
+    }
+}
+
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use crate::reactor::testing::{socket_pair, write_byte};
+    #[cfg(unix)]
     use std::os::fd::AsRawFd;
     use std::time::{Duration, Instant};
 

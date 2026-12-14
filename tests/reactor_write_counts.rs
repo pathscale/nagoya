@@ -6,7 +6,7 @@
 //! silently, which is worse than a flake. Cargo runs each test binary in its
 //! own process, so a file with one test in it is the isolation this needs.
 
-#![cfg(feature = "syscall-counters")]
+#![cfg(all(unix, feature = "syscall-counters"))]
 
 use nagoya::reactor::{Addr, Reactor, TcpStream, block_on_with, counters};
 use std::io::Read as _;

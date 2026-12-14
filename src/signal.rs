@@ -829,6 +829,7 @@ mod std_signal {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 mod eko_signal {
     use core::future::Future;
     use core::pin::Pin;
@@ -1116,6 +1117,101 @@ mod eko_signal {
 
         fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
             self.get_mut().signal.poll_recv(cx)
+        }
+    }
+
+    /// tokio-compatible unix signal helpers.
+    pub mod unix {
+        pub use super::{Signal, SignalKind};
+
+        /// Wait for `kind` on the reactor behind `handle`.
+        pub fn signal(kind: SignalKind, handle: &crate::reactor::Handle) -> super::Result<Signal> {
+            Signal::new(kind, handle)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod eko_signal {
+    use core::future::Future;
+    use core::pin::Pin;
+    use core::task::{Context, Poll};
+
+    use crate::reactor::driver::Handle;
+    use crate::reactor::error::{Errno, Result};
+
+    /// Which signal a [`Signal`] waits for.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SignalKind(i32);
+
+    impl SignalKind {
+        /// `SIGHUP`.
+        #[must_use]
+        pub const fn hangup() -> Self {
+            Self(eko::libc_lite::SIGHUP)
+        }
+
+        /// `SIGINT`.
+        #[must_use]
+        pub const fn interrupt() -> Self {
+            Self(eko::libc_lite::SIGINT)
+        }
+
+        /// `SIGTERM`.
+        #[must_use]
+        pub const fn terminate() -> Self {
+            Self(eko::libc_lite::SIGTERM)
+        }
+
+        /// An arbitrary signal number.
+        #[must_use]
+        pub const fn from_raw(signo: i32) -> Self {
+            Self(signo)
+        }
+
+        /// The signal number.
+        #[must_use]
+        pub const fn as_raw(self) -> i32 {
+            self.0
+        }
+    }
+
+    /// A waiter for one signal (unsupported on Windows; `Signal::new` returns `ENOSYS`).
+    #[derive(Debug)]
+    pub struct Signal {
+        kind: SignalKind,
+    }
+
+    impl Signal {
+        /// Wait for `kind` on `handle`'s reactor. Returns `ENOSYS` on Windows.
+        pub fn new(_kind: SignalKind, _handle: &Handle) -> Result<Self> {
+            Err(Errno(eko::libc_lite::ENOSYS))
+        }
+
+        /// The signal this waiter was created for.
+        #[must_use]
+        pub fn kind(&self) -> SignalKind {
+            self.kind
+        }
+
+        /// Complete the next time this signal is delivered.
+        pub fn recv(&mut self) -> Recv<'_> {
+            Recv { signal: self }
+        }
+    }
+
+    /// A poll of [`Signal::recv`].
+    #[must_use = "a signal is not waited for until the future is polled"]
+    pub struct Recv<'a> {
+        signal: &'a mut Signal,
+    }
+
+    impl Future for Recv<'_> {
+        type Output = Result<SignalKind>;
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let _ = self.signal.kind;
+            Poll::Ready(Err(Errno(eko::libc_lite::ENOSYS)))
         }
     }
 

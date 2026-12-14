@@ -1216,15 +1216,14 @@ mod accept_recovery_tests {
     }
 
     fn wait_for_peer(listener: &TcpListener) {
-        let mut readiness = libc::pollfd {
+        let mut readiness = [eko::poll::PollFd {
             fd: listener.inner.raw(),
-            events: libc::POLLIN,
+            events: eko::poll::POLLIN,
             revents: 0,
-        };
-        // SAFETY: readiness is one live pollfd and the listener owns its fd.
-        let ready = unsafe { libc::poll(&mut readiness, 1, 1000) };
+        }];
+        let ready = eko::poll::poll(&mut readiness, 1000).expect("poll");
         assert_eq!(ready, 1, "peer did not reach the accept queue");
-        assert_ne!(readiness.revents & libc::POLLIN, 0);
+        assert_ne!(readiness[0].revents & eko::poll::POLLIN, 0);
     }
 
     fn accepted_port(result: Poll<Result<(TcpStream, Addr)>>) -> u16 {

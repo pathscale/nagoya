@@ -314,7 +314,13 @@ impl StreamError {
     /// the number differs: 11 on Linux, 35 on the BSDs and macOS. A consumer
     /// that does have libc should build the value from its own constant; this
     /// exists for one that does not.
-    pub const WOULD_BLOCK: Self = Self(if cfg!(target_os = "linux") { 11 } else { 35 });
+    pub const WOULD_BLOCK: Self = Self(if cfg!(target_os = "linux") {
+        11
+    } else if cfg!(target_os = "windows") {
+        140
+    } else {
+        35
+    });
 
     /// `EINTR`, which is 4 on every target this supports.
     pub const INTERRUPTED: Self = Self(4);
@@ -336,7 +342,7 @@ impl StreamError {
     /// call returns.
     #[must_use]
     pub const fn would_block(self) -> bool {
-        self.0 == 11 || self.0 == 35
+        self.0 == 11 || self.0 == 35 || self.0 == 140 || self.0 == 10035
     }
 
     /// Whether a signal cut the call short and it can be retried as-is.
