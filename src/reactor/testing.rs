@@ -51,7 +51,7 @@ mod imp {
 
     impl TestSocket {
         pub(in crate::reactor) fn as_raw_fd(&self) -> i32 {
-            self.0.as_raw_socket() as i32
+            i32::try_from(self.0.as_raw_socket()).expect("socket fits reactor key")
         }
     }
 

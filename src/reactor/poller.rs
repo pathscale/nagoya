@@ -641,7 +641,10 @@ mod sys {
                 let failed = invalid || (flags & (libc::POLLHUP | libc::POLLERR)) != 0;
                 let readable = failed || (flags & libc::POLLIN) != 0;
                 let writable = failed || (flags & libc::POLLOUT) != 0;
-                if let Some(entry) = entries.iter_mut().find(|e| e.fd == fd && e.token == token) {
+                let Some(entry) = entries.iter_mut().find(|e| e.fd == fd && e.token == token) else {
+                    continue;
+                };
+                {
                     if readable {
                         entry.armed_read = false;
                     }
@@ -858,7 +861,7 @@ mod tests {
         use std::os::windows::io::IntoRawSocket;
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let raw_fd = listener.into_raw_socket() as i32;
+        let raw_fd = i32::try_from(listener.into_raw_socket()).expect("socket fits reactor key");
         let poller = Poller::new().expect("poller");
         poller
             .add(

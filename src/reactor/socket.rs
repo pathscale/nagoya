@@ -181,15 +181,27 @@ mod libc {
         }
     }
 
+    fn take_socket(socket: win32::SOCKET) -> c_int {
+        if socket == win32::INVALID_SOCKET {
+            record_wsa();
+            return -1;
+        }
+        // The shared reactor uses nonnegative i32 keys. Never alias a live
+        // handle by narrowing it. Ownership transfers only on success.
+        match c_int::try_from(socket) {
+            Ok(fd) => fd,
+            Err(_) => {
+                unsafe { win32::closesocket(socket) };
+                set_errno(eko::libc_lite::EMFILE);
+                -1
+            }
+        }
+    }
+
     pub unsafe fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int {
         ensure_winsock();
         let s = unsafe { win32::socket(domain, ty, protocol) };
-        if s == win32::INVALID_SOCKET {
-            record_wsa();
-            -1
-        } else {
-            s as c_int
-        }
+        take_socket(s)
     }
 
     pub unsafe fn close(fd: c_int) -> c_int {
@@ -224,12 +236,7 @@ mod libc {
 
     pub unsafe fn accept(fd: c_int, addr: *mut sockaddr, len: *mut socklen_t) -> c_int {
         let s = unsafe { win32::accept(to_sock(fd), addr.cast(), len) };
-        if s == win32::INVALID_SOCKET {
-            record_wsa();
-            -1
-        } else {
-            s as c_int
-        }
+        take_socket(s)
     }
 
     pub unsafe fn connect(fd: c_int, addr: *const sockaddr, len: socklen_t) -> c_int {
