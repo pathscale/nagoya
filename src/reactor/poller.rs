@@ -369,7 +369,6 @@ mod sys {
     struct WakeSocket {
         tx: SOCKET,
         rx: SOCKET,
-        pending: AtomicBool,
     }
 
     impl WakeSocket {
@@ -438,24 +437,17 @@ mod sys {
                 return Err(err);
             }
 
-            Ok(Self {
-                tx,
-                rx,
-                pending: AtomicBool::new(false),
-            })
+            Ok(Self { tx, rx })
         }
 
         fn wake(&self) -> Result<()> {
-            if !self.pending.swap(true, Ordering::AcqRel) {
-                let byte = [1u8; 1];
-                let sent = unsafe { send(self.tx, byte.as_ptr().cast(), 1, 0) };
-                if sent == SOCKET_ERROR {
-                    let wsa = unsafe { WSAGetLastError() };
-                    let errno = libc::wsa_err_to_errno(wsa);
-                    if errno != libc::EWOULDBLOCK {
-                        self.pending.store(false, Ordering::Release);
-                        return Err(Errno(errno));
-                    }
+            let byte = [1u8; 1];
+            let sent = unsafe { send(self.tx, byte.as_ptr().cast(), 1, 0) };
+            if sent == SOCKET_ERROR {
+                let wsa = unsafe { WSAGetLastError() };
+                let errno = libc::wsa_err_to_errno(wsa);
+                if errno != libc::EWOULDBLOCK {
+                    return Err(Errno(errno));
                 }
             }
             Ok(())
@@ -469,7 +461,6 @@ mod sys {
                     break;
                 }
             }
-            self.pending.store(false, Ordering::Release);
         }
     }
 
@@ -626,33 +617,56 @@ mod sys {
             }
 
             if rc > 0 {
-                let mut entries = self.entries.lock();
-                for (pfd, &(fd, token)) in wsa_fds[1..].iter().zip(tokens.iter()) {
-                    let flags = pfd.revents;
-                    if flags == 0 {
-                        continue;
-                    }
-                    let failed = (flags & (libc::POLLHUP | libc::POLLERR)) != 0;
-                    let readable = failed || (flags & libc::POLLIN) != 0;
-                    let writable = failed || (flags & libc::POLLOUT) != 0;
-                    if let Some(entry) = entries.iter_mut().find(|e| e.fd == fd && e.token == token)
-                    {
-                        if readable {
-                            entry.armed_read = false;
-                        }
-                        if writable {
-                            entry.armed_write = false;
-                        }
-                    }
-                    out.push(Event {
-                        token,
-                        readable,
-                        writable,
-                        hangup: failed,
-                    });
-                }
+                self.apply_revents(
+                    wsa_fds[1..]
+                        .iter()
+                        .zip(tokens.iter())
+                        .map(|(pfd, &(fd, token))| (fd, token, pfd.revents)),
+                    out,
+                );
             }
             Ok(())
+        }
+
+        fn apply_revents<I>(&self, revents: I, out: &mut Vec<Event>)
+        where
+            I: IntoIterator<Item = (i32, u64, libc::c_short)>,
+        {
+            let mut entries = self.entries.lock();
+            for (fd, token, flags) in revents {
+                if flags == 0 {
+                    continue;
+                }
+                let invalid = (flags & libc::POLLNVAL) != 0;
+                let failed = invalid || (flags & (libc::POLLHUP | libc::POLLERR)) != 0;
+                let readable = failed || (flags & libc::POLLIN) != 0;
+                let writable = failed || (flags & libc::POLLOUT) != 0;
+                if let Some(entry) = entries.iter_mut().find(|e| e.fd == fd && e.token == token) {
+                    if readable {
+                        entry.armed_read = false;
+                    }
+                    if writable {
+                        entry.armed_write = false;
+                    }
+                    if invalid {
+                        entry.interest = Interest {
+                            readable: false,
+                            writable: false,
+                        };
+                    }
+                }
+                out.push(Event {
+                    token,
+                    readable,
+                    writable,
+                    hangup: failed,
+                });
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn inject_pollnval_for_test(&self, fd: i32, token: u64, out: &mut Vec<Event>) {
+            self.apply_revents(core::iter::once((fd, token, libc::POLLNVAL)), out);
         }
 
         pub(super) fn wake(&self) -> Result<()> {
@@ -794,5 +808,98 @@ mod tests {
             start.elapsed() < Duration::from_secs(1),
             "zero timeout blocked"
         );
+    }
+
+    #[test]
+    fn concurrent_wake_and_wait_never_loses_a_wake() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let poller = Arc::new(Poller::new().expect("poller"));
+        let done = Arc::new(AtomicBool::new(false));
+        let waker = Arc::clone(&poller);
+        let flag = Arc::clone(&done);
+
+        let t = std::thread::spawn(move || {
+            while !flag.load(Ordering::Acquire) {
+                let _ = waker.wake();
+                std::thread::yield_now();
+            }
+        });
+
+        let mut events = Vec::new();
+        let start = Instant::now();
+        for _ in 0..200 {
+            events.clear();
+            poller.wait(&mut events, Some(2_000_000_000)).expect("wait");
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "concurrent wake/wait stalled"
+            );
+        }
+        done.store(true, Ordering::Release);
+        t.join().expect("join waker");
+
+        // Final standalone wake after concurrent stress must still arrive.
+        poller.wake().expect("final wake");
+        events.clear();
+        let final_start = Instant::now();
+        poller.wait(&mut events, None).expect("final wait");
+        assert!(
+            final_start.elapsed() < Duration::from_secs(2),
+            "final wake after drain was lost"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn closed_descriptor_reports_failure_and_does_not_spin() {
+        use std::net::TcpListener;
+        use std::os::windows::io::IntoRawSocket;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let raw_fd = listener.into_raw_socket() as i32;
+        let poller = Poller::new().expect("poller");
+        poller
+            .add(
+                raw_fd,
+                99,
+                Interest {
+                    readable: true,
+                    writable: true,
+                },
+            )
+            .expect("add closed target");
+
+        let close_rc = unsafe {
+            eko::libc_lite::win32::closesocket((raw_fd as u32) as eko::libc_lite::win32::SOCKET)
+        };
+        assert_eq!(close_rc, 0, "closesocket failed");
+
+        // Live WSAPoll on Windows 11 must not error or spin on a closed socket.
+        let mut events = Vec::new();
+        let start = Instant::now();
+        poller.wait(&mut events, Some(50_000_000)).expect("wait");
+        if !events.is_empty() {
+            assert_eq!(events[0].token, 99);
+            assert!(events[0].hangup, "expected failure event on closed handle");
+        } else {
+            assert!(start.elapsed() >= Duration::from_millis(20));
+        }
+
+        // Verify POLLNVAL (`0x0004`) marks failure, disarms both directions,
+        // clears interest so `rearm` cannot resurrect it, and never spins.
+        events.clear();
+        poller.0.inject_pollnval_for_test(raw_fd, 99, &mut events);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].token, 99);
+        assert!(events[0].hangup && events[0].readable && events[0].writable);
+
+        events.clear();
+        poller.0.rearm(raw_fd, true, true);
+        let start = Instant::now();
+        poller.wait(&mut events, Some(50_000_000)).expect("second wait");
+        assert!(events.is_empty(), "POLLNVAL handle re-triggered or spun");
+        assert!(start.elapsed() >= Duration::from_millis(20));
     }
 }
