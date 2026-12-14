@@ -76,7 +76,17 @@ pub fn resolve(host: &str, port: u16) -> core::result::Result<alloc::vec::Vec<Ad
         ]);
     }
 
-    if let Ok(contents) = eko::file::read_to_string("/etc/hosts") {
+    #[cfg(not(target_os = "windows"))]
+    let hosts_path: alloc::string::String = alloc::string::String::from("/etc/hosts");
+    #[cfg(target_os = "windows")]
+    let hosts_path: alloc::string::String = {
+        let root = eko::env::var_os("SystemRoot")
+            .and_then(|v| core::str::from_utf8(&v).ok().map(alloc::string::String::from))
+            .unwrap_or_else(|| alloc::string::String::from("C:/Windows"));
+        alloc::format!("{root}\\System32\\drivers\\etc\\hosts")
+    };
+
+    if let Ok(contents) = eko::file::read_to_string(&hosts_path) {
         let mut found = Vec::new();
         for line in contents.lines() {
             let line = line.split('#').next().unwrap_or("").trim();
@@ -139,6 +149,7 @@ fn ip_to_addr(ip: core::net::IpAddr, port: u16) -> Addr {
 
 fn load_nameservers() -> Vec<core::net::SocketAddr> {
     let mut servers = Vec::new();
+    #[cfg(not(target_os = "windows"))]
     if let Ok(contents) = eko::file::read_to_string("/etc/resolv.conf") {
         for line in contents.lines() {
             let line = line.split('#').next().unwrap_or("").trim();
@@ -160,6 +171,8 @@ fn load_nameservers() -> Vec<core::net::SocketAddr> {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    load_windows_nameservers(&mut servers);
     let fb1 = core::net::SocketAddr::V4(core::net::SocketAddrV4::new(
         core::net::Ipv4Addr::new(169, 254, 169, 253),
         53,
@@ -175,6 +188,65 @@ fn load_nameservers() -> Vec<core::net::SocketAddr> {
         servers.push(fb2);
     }
     servers
+}
+
+#[cfg(target_os = "windows")]
+fn load_windows_nameservers(servers: &mut Vec<core::net::SocketAddr>) {
+    #[repr(C)]
+    struct IpAddrString {
+        next: *const IpAddrString,
+        ip_address: [u8; 16],
+        ip_mask: [u8; 16],
+        context: u32,
+    }
+    #[repr(C)]
+    struct FixedInfo {
+        host_name: [u8; 132],
+        domain_name: [u8; 132],
+        current_dns_server: *const IpAddrString,
+        dns_server_list: IpAddrString,
+        node_type: u32,
+        scope_id: [u8; 260],
+        enable_routing: u32,
+        enable_proxy: u32,
+        enable_dns: u32,
+    }
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetNetworkParams(fixed_info: *mut core::ffi::c_void, out_buf_len: *mut u32) -> u32;
+    }
+
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    let mut len: u32 = 0;
+    let rc = unsafe { GetNetworkParams(core::ptr::null_mut(), &mut len) };
+    if rc != ERROR_BUFFER_OVERFLOW && rc != 0 {
+        return;
+    }
+    let alloc_len = (len as usize).max(core::mem::size_of::<FixedInfo>());
+    let mut buf = alloc::vec![0u64; alloc_len.div_ceil(8)];
+    let mut cap = (buf.len() * 8) as u32;
+    if unsafe { GetNetworkParams(buf.as_mut_ptr().cast(), &mut cap) } != 0 {
+        return;
+    }
+    let info = unsafe { &*(buf.as_ptr().cast::<FixedInfo>()) };
+    let mut cur: *const IpAddrString = &info.dns_server_list;
+    while !cur.is_null() {
+        let entry = unsafe { &*cur };
+        let raw = &entry.ip_address;
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        if let Ok(s) = core::str::from_utf8(&raw[..end]) {
+            let s = s.trim();
+            if !s.is_empty() {
+                if let Ok(ip) = s.parse::<core::net::IpAddr>() {
+                    let addr = core::net::SocketAddr::new(ip, 53);
+                    if !servers.contains(&addr) {
+                        servers.push(addr);
+                    }
+                }
+            }
+        }
+        cur = entry.next;
+    }
 }
 
 fn next_dns_txid(salt: u16) -> u16 {

@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Child processes, through the public API, under three executors.
 //!
 //! The executor is the variable that matters here. A child's pipes and its

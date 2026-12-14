@@ -10,10 +10,11 @@ mod support;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::Waker;
 use nagoya::reactor::{Interest, Reactor};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
-use support::{socket_pair, write_byte};
+use support::{drain_nonblocking, socket_pair, write_byte};
 
 /// A waker that runs a closure. Local to this file: the crate does not export
 /// one, and a test that needs to observe a wake needs exactly this much.
@@ -175,12 +176,7 @@ fn socket_events_do_not_disturb_the_timer_deadline() {
         let waker = waker_fn(|| {});
         registration.poll_readable(&waker);
         write_byte(&b);
-        let mut drain = [0u8; 8];
-        // SAFETY: reading into a live local buffer from a valid descriptor.
-        #[allow(unsafe_code)]
-        unsafe {
-            libc::read(a.as_raw_fd(), drain.as_mut_ptr().cast::<libc::c_void>(), 8);
-        }
+        drain_nonblocking(&a);
     }
     std::thread::sleep(Duration::from_millis(100));
 

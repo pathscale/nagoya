@@ -354,19 +354,18 @@ impl Registration {
     /// speculative call skippable: measured at 1.24 wasted reads per message
     /// across eight connections, 38 percent of all reads.
     pub fn take_readable_or_park(&self, waker: &Waker) -> bool {
-        let mut wakers = self.slot.wakers.lock();
-        // A hung-up descriptor is permanently worth reading: `recv` answers 0
-        // rather than `EWOULDBLOCK`, so this neither spins nor costs a wasted
-        // syscall. It is checked because the hang-up may have arrived on the
-        // same edge as the last of the data, and that read cleared `readable`.
-        if wakers.readable || wakers.hangup {
-            wakers.readable = false;
-            return true;
+        {
+            let mut wakers = self.slot.wakers.lock();
+            if wakers.readable || wakers.hangup {
+                wakers.readable = false;
+                return true;
+            }
+            match &wakers.reader {
+                Some(existing) if existing.will_wake(waker) => {}
+                _ => wakers.reader = Some(waker.clone()),
+            }
         }
-        match &wakers.reader {
-            Some(existing) if existing.will_wake(waker) => {}
-            _ => wakers.reader = Some(waker.clone()),
-        }
+        self.shared.poller.rearm_readable(self.fd);
         false
     }
 
@@ -403,6 +402,8 @@ impl Registration {
         // A waker can execute arbitrary code; invoke it outside the lock.
         if ready {
             waker.wake_by_ref();
+        } else {
+            self.shared.poller.rearm_readable(self.fd);
         }
     }
 
@@ -454,11 +455,14 @@ impl Registration {
                 Some(_) => parked,
                 None => {
                     accept.waiting.push((id, parked));
+                    drop(wakers);
+                    self.shared.poller.rearm_readable(self.fd);
                     return None;
                 }
             };
             drop(wakers);
             drop(previous);
+            self.shared.poller.rearm_readable(self.fd);
             return None;
         }
     }
@@ -482,15 +486,18 @@ impl Registration {
     /// The write side's twin of [`Self::take_readable_or_park`], and the thing
     /// that lets a write skip the syscall whose only job was to be rejected.
     pub fn take_writable_or_park(&self, waker: &Waker) -> bool {
-        let mut wakers = self.slot.wakers.lock();
-        if wakers.writable {
-            wakers.writable = false;
-            return true;
+        {
+            let mut wakers = self.slot.wakers.lock();
+            if wakers.writable {
+                wakers.writable = false;
+                return true;
+            }
+            match &wakers.writer {
+                Some(existing) if existing.will_wake(waker) => {}
+                _ => wakers.writer = Some(waker.clone()),
+            }
         }
-        match &wakers.writer {
-            Some(existing) if existing.will_wake(waker) => {}
-            _ => wakers.writer = Some(waker.clone()),
-        }
+        self.shared.poller.rearm_writable(self.fd);
         false
     }
 
@@ -517,6 +524,8 @@ impl Registration {
         };
         if ready {
             waker.wake_by_ref();
+        } else {
+            self.shared.poller.rearm_writable(self.fd);
         }
     }
 

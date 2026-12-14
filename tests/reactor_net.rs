@@ -366,6 +366,7 @@ fn tcp_sees_eof_after_a_short_read() {
 /// overhead against it, which would make the reported capacity larger than the
 /// usable one and the assumption wrong in the dangerous direction. CI is Linux,
 /// so this is where that gets answered rather than reasoned about.
+#[cfg(unix)]
 #[test]
 fn a_write_of_the_whole_send_buffer_fills_it() {
     use nagoya::reactor::Addr;

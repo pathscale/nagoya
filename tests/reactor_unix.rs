@@ -11,6 +11,8 @@
 //! Both directions are here. Serving is the obvious half; connecting to a path
 //! is the other one, and the half that gets skipped because it looks free.
 
+#![cfg(unix)]
+
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
